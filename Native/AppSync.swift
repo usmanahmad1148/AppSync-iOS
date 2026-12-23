@@ -20,7 +20,7 @@ struct Media: Identifiable {
 @MainActor final class Session: ObservableObject {
     typealias JSON = [String:Any]
     @Published var files = [Media]()
-    @Published var message = "Turn on a category and choose items to begin."
+    @Published var message = "Enter the admin email and choose categories."
     @Published var code = ""
     @Published var phase = "select"
     private var token = "", receipt = "", path = ""
@@ -33,11 +33,23 @@ struct Media: Identifiable {
     @Published var history = UserDefaults.standard.stringArray(forKey:"events") ?? []
     @Published var importing = false
     @Published var contacts = [Chosen]()
-    private var savedScopes = [String]()
+    @Published private(set) var savedScopes = [String]()
+    @Published private(set) var requested = Set<String>()
+    @Published var consent = false
+    var admin:String { email.trimmingCharacters(in:.whitespacesAndNewlines) }
+    var canPair:Bool {
+        phase == "select" && consent && !requested.isEmpty &&
+        admin.range(of: #"^[^@\s]+@[^@\s]+\.[^@\s]+$"#,options:.regularExpression) != nil
+    }
+    func toggleCategory(_ key:String) {
+        guard phase == "select" else { return }
+        consent = false
+        if requested.contains(key) { requested.remove(key) } else { requested.insert(key) }
+    }
     var scopes: [String] { Array(Set(files.map(\.scope) + (contacts.isEmpty ? [] : ["contacts"]))) }
     var count: Int { files.count + contacts.count }
-    var editable: Bool { phase == "select" || phase == "ready" }
-    var permitted: Bool { phase == "select" || Set(scopes).isSubset(of:Set(savedScopes)) }
+    var editable: Bool { phase == "ready" }
+    var permitted: Bool { Set(scopes).isSubset(of:Set(savedScopes)) }
     @Published var keepHistory = UserDefaults.standard.object(forKey:"keepHistory") as? Bool ?? true {
         didSet { UserDefaults.standard.set(keepHistory,forKey:"keepHistory") }
     }
@@ -68,7 +80,7 @@ struct Media: Identifiable {
                   let type = v.contentType, let mime = type.preferredMIMEType,
                   let size = v.fileSize, size > 0 else { continue }
             let scope = type.conforms(to: .image) ? "photos" : type.conforms(to: .movie) ? "videos" : type.conforms(to: .audio) ? "audio" : ""
-            if !scope.isEmpty { files.append(Media(id: scope + "_"+String(Int.random(in:1...9007199254740991)),url:url,scope:scope,mime:mime,size:size)) }
+            if savedScopes.contains(scope) { files.append(Media(id: scope + "_"+String(Int.random(in:1...9007199254740991)),url:url,scope:scope,mime:mime,size:size)) }
         }
         message = "\(files.count) selected. Nothing shared yet."
     }
@@ -89,14 +101,16 @@ struct Media: Identifiable {
         if data.isEmpty { return [:] }
         return try JSONSerialization.jsonObject(with:data) as? JSON ?? [:]
     }
-    func pair(_ email:String) {
-        savedScopes = scopes
+    func pair() {
+        guard canPair else { return }
+        let email = admin
+        savedScopes = requested.sorted()
         phase = "pending"
         message = "Requesting approval…"
         let current = generation
         job = Task {
             do {
-                let r = try await api("pairing-requests","","POST",["owner_email":email,"device_id":UUID().uuidString.lowercased(),"name":"iPhone","consent":true,"scopes":scopes])
+                let r = try await api("pairing-requests","","POST",["owner_email":email,"device_id":UUID().uuidString.lowercased(),"name":"iPhone","consent":true,"scopes":savedScopes])
                 guard let id = r["request_id"] as? String, let poll = r["poll_token"] as? String,
                       let digits = r["verification_code"] as? String, digits.count == 6,
                       let seconds = r["expires_in"] as? Int,(1...600).contains(seconds) else { throw Failure.invalid }
@@ -214,6 +228,7 @@ struct Media: Identifiable {
         generation = UUID()
         job?.cancel()
         phase = "closing"
+        requested.removeAll(); savedScopes = []; consent = false
         Vault.clear(); contacts = []; log("Ended session")
         try? FileManager.default.removeItem(at:staging)
         code = ""
@@ -319,7 +334,7 @@ struct Home:View {
     @State private var photos = [PhotosPickerItem]()
     @State private var files = false
     @State private var contact = false
-    @State private var consent = false
+    
     @State private var preview:URL?
     @State private var scoped:URL?
     @State private var health = ""
@@ -333,23 +348,29 @@ struct Home:View {
         TabView {
             NavigationStack {
                 Form {
+                    if s.phase != "select" {
                     Section {
                         Label(s.phase == "sharing" ? "Sharing now" : "Sharing off",systemImage:s.phase == "sharing" ? "antenna.radiowaves.left.and.right" : "lock.fill").font(.headline)
                         Text(s.message)
                         if !s.code.isEmpty { Text(s.code).font(.largeTitle.monospacedDigit().bold()) }
                     }
+                    }
                     server
-                    accessControls
-                    selection
+                    if s.phase == "select" {
+                        pairingCategories
+                    } else if s.phase == "ready" || s.phase == "sharing" {
+                        accessControls
+                        selection
+                    }
                     approval
-                }.navigationTitle("AppSync")
+                }.navigationTitle("AppSync").scrollDismissesKeyboard(.interactively)
             }.tabItem { Label("Dashboard",systemImage:"square.grid.2x2") }
             NavigationStack {
                 Form {
                     Section("Device permissions") {
-                        Text("Use the dashboard switches to pick individual items. No full library or address book access is requested.")
+                        Text("Choose categories on the dashboard, then pair. Use the switches after approval to select individual items.")
                         ForEach(["photos","videos","audio","contacts"],id:\.self) { key in
-                            LabeledContent(key.capitalized,value:selected(key) == 0 ? "Off" : "\(selected(key)) chosen")
+                            LabeledContent(key.capitalized,value:selected(key) == 0 ? (s.requested.contains(key) || s.savedScopes.contains(key) ? "Selected category" : "Off") : "\(selected(key)) chosen")
                         }
                     }
                     Section("Pause notifications") {
@@ -399,22 +420,21 @@ struct Home:View {
             }
         }
         .photosPicker(isPresented:$showPhotos,selection:$photos,maxSelectionCount:30,matching:photoKind == "photos" ? .images : .videos)
-        .onChange(of:s.email) { _ in consent = false }
-        .onChange(of:s.phase) { phase in if phase == "closing" { consent = false } }
+        .onChange(of:s.email) { _ in if s.phase == "select" { s.consent = false } }
         .fileImporter(isPresented:$files,allowedContentTypes:[.audio],allowsMultipleSelection:true) { result in
-            if let urls = try? result.get() { consent = false; s.select(urls) }
+            if let urls = try? result.get() { s.select(urls) }
         }
         .sheet(isPresented:$contact) {
             ContactChooser { value in
                 contact = false
-                if let value, s.editable { consent = false; s.contacts.append(value) }
+                if let value, s.editable, s.savedScopes.contains("contacts") { s.contacts.append(value) }
             }
         }
         .quickLookPreview($preview)
         .onChange(of:preview) { value in if value == nil { scoped?.stopAccessingSecurityScopedResource(); scoped = nil } }
         .onChange(of:photos) { items in
             guard !items.isEmpty else { return }
-            consent = false; s.importing = true
+            s.importing = true
             Task { @MainActor in
                 var urls = [URL]()
                 for item in items {
@@ -427,9 +447,9 @@ struct Home:View {
         }
     }
     var server:some View {
-        Section("Server details") {
+        Section("DeviceLink · Pairing v4") {
             Text("api.websketcherss.com").font(.subheadline)
-            TextField("Owner email",text:$s.email).keyboardType(.emailAddress).textInputAutocapitalization(.never).autocorrectionDisabled().disabled(s.phase != "select")
+            TextField("Admin email",text:$s.email).keyboardType(.emailAddress).textInputAutocapitalization(.never).autocorrectionDisabled().disabled(s.phase != "select")
             Button("Test connection") {
                 Task {
                     health = "Checking…"
@@ -460,8 +480,7 @@ struct Home:View {
         key == "contacts" ? s.contacts.count : s.files.filter { $0.scope == key }.count
     }
     func choose(_ key:String) {
-        guard s.editable, !s.importing else { return }
-        consent = false
+        guard s.editable, s.savedScopes.contains(key), !s.importing else { return }
         switch key {
         case "contacts": contact = true
         case "audio": files = true
@@ -471,22 +490,21 @@ struct Home:View {
     func category(_ key:String) -> some View {
         let n = selected(key)
         let enabled = Binding<Bool>(get:{ selected(key) > 0 },set:{ value in
-            guard s.editable, !s.importing else { return }
-            consent = false
-            if value { choose(key) }
+            guard s.editable, s.savedScopes.contains(key), !s.importing else { return }
+                if value { choose(key) }
             else if key == "contacts" { s.contacts = [] }
             else { for f in s.files.filter({ $0.scope == key }) { s.remove(f) } }
         })
         return Toggle(isOn:enabled) {
             VStack(alignment:.leading) {
                 Text(key.capitalized)
-                Text(n == 0 ? "Off" : "\(n) selected · " + (consent ? "Approved" : "Review required")).font(.caption).foregroundColor(.secondary)
+                Text(n == 0 ? "Off" : "\(n) selected · " + (s.phase == "sharing" ? "Sharing" : "Ready")).font(.caption).foregroundColor(.secondary)
             }
         }.disabled(!s.editable || s.importing)
     }
     var accessControls:some View {
         Section {
-            ForEach(["photos","videos","audio","contacts"],id:\.self) { key in category(key) }
+            ForEach(s.savedScopes,id:\.self) { key in category(key) }
             if s.importing { ProgressView("Importing…") }
             if s.phase == "sharing" { Button("Pause to change permissions") { s.pause() } }
         } header: { Text("Permissions & sharing") } footer: {
@@ -508,32 +526,38 @@ struct Home:View {
                         preview = f.url
                     }.buttonStyle(.borderless)
                     Spacer()
-                    if s.editable { Button("Remove") { consent = false; s.remove(f) }.buttonStyle(.borderless) }
+                    if s.editable { Button("Remove") { s.remove(f) }.buttonStyle(.borderless) }
                 }
             }
             ForEach(s.contacts) { c in
                 VStack(alignment:.leading) {
                     Text(c.name); Text(c.number).font(.caption)
-                    if s.editable { Button("Remove") { consent = false; s.contacts = [] } }
+                    if s.editable { Button("Remove") { s.contacts = [] } }
                 }
             }
         }
     }
+    var pairingCategories:some View {
+        Section {
+            ForEach(["photos","videos","audio","contacts"],id:\.self) { key in
+                Button { s.toggleCategory(key) } label: {
+                    Label(key.capitalized,systemImage:s.requested.contains(key) ? "checkmark.square.fill" : "square")
+                }.accessibilityValue(s.requested.contains(key) ? "Checked" : "Unchecked")
+            }
+        } header: { Text("Data access") } footer: {
+            Text("Choose categories for this pairing. After approval, select the items to share on this iPhone.")
+        }
+    }
     var approval:some View {
         Section {
-            if s.editable {
-                Text(s.scopes.sorted().joined(separator:", ").capitalized).font(.headline)
-                if !s.permitted { Text("End pairing and pair again to add a new category.").foregroundColor(.orange) }
-                Button {
-                    consent.toggle()
-                } label: {
-                    Label("I approve access to these categories for this server when I start sharing.",systemImage:consent ? "checkmark.square.fill" : "square")
-                }.disabled(s.count == 0 || s.importing || !s.permitted)
-                if s.phase == "select" {
-                    Button("Request pairing") { s.pair(s.email) }.disabled(!consent || !s.email.contains("@") || s.importing || s.count == 0)
-                } else {
-                    Button("Start sharing") { s.start() }.disabled(!consent || !s.permitted || s.importing || s.count == 0)
-                }
+            if s.phase == "select" {
+                Button { s.consent.toggle() } label: {
+                    Label("I approve access to these categories for this server when I start sharing.",systemImage:s.consent ? "checkmark.square.fill" : "square")
+                }.disabled(s.requested.isEmpty).accessibilityValue(s.consent ? "Checked" : "Unchecked")
+                Button("Request pairing") { s.pair() }.disabled(!s.canPair)
+            }
+            if s.phase == "ready" {
+                Button("Start sharing") { s.start() }.disabled(!s.permitted || s.importing || s.count == 0)
             }
             if s.phase == "sharing" { Button("Pause sharing") { s.pause() } }
             if s.phase != "select" {
