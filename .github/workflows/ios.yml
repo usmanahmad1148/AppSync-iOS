@@ -1,0 +1,28 @@
+name: Build AppSync
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile for iPhone
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -project Native/AppSync.xcodeproj -target AppSync -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/out" build
+          mkdir Payload
+          cp -R "$RUNNER_TEMP/out/AppSync.app" Payload/
+          test -s Payload/AppSync.app/AppSync
+          plutil -lint Payload/AppSync.app/Info.plist
+          /usr/bin/zip -qry AppSync-unsigned.ipa Payload
+          unzip -tq AppSync-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AppSync-iPhone
+          path: AppSync-unsigned.ipa
+          retention-days: 3
+          if-no-files-found: error
